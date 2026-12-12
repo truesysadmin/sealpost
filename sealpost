@@ -1,0 +1,713 @@
+#!/usr/bin/env bash
+set -euo pipefail
+VERSION=0.1.0
+# Literal newline and CR: bash 3.2 mishandles $'...' inside case patterns.
+NL=$'\n'
+CR=$'\r'
+
+usage() {
+    cat <<'EOF'
+Usage:
+  sealpost --version
+  sealpost send [-k <pubkeys-file>] [-p] [-f <path> [-o <out>] [--force]] <recipient> [<recipient>...]
+  sealpost send alice bob
+  sealpost send -f report.pdf alice
+  sealpost send --share [-f <path>] [-p] <recipient> [<recipient>...]
+  sealpost recv [-i <identity>] [-p] [-o <out>] [--force] <gist-url-or-id>
+  sealpost burn <gist-url-or-id>...
+  sealpost burn --all
+  sealpost burn --older-than 1d              # suitable for cron/launchd
+  (send --share also deletes your sealpost gists older than SEALPOST_AUTOBURN, default 1d; off disables)
+  --share uploads armored ciphertext as a secret gist (files up to 5 MiB).
+  Share URLs are printed, or copied on a terminal unless -p is given.
+  Delete shared gists after recipients confirm; --share rejects -o/--force.
+  sealpost users
+  sealpost users add [--force] [--no-check] <alias> <github-login> [name...]
+  sealpost users add alice alice-gh "Alice A."
+  sealpost users rm <alias>
+  sealpost recv [-i <identity>] [-p] [-o <out>] [--force] [<file>]
+
+Send encrypts stdin (or a hidden prompt) to GitHub SSH keys.
+Recv decrypts a file, stdin, or the clipboard; -i may be repeated.
+-f encrypts a file to ./<basename>.age by default, without clipboard use.
+Binary files decrypt to their basename without .age; -o selects an output.
+Output files are never overwritten unless --force is given.
+-p prints to stdout instead of copying when stdout is a terminal.
+SEALPOST_ORG enables membership checks when non-empty; unset or empty skips them.
+SEALPOST_IDENTITY selects a private key when no -i is supplied.
+SEALPOST_USERS selects the directory file (default: ~/.config/sealpost/users).
+Recipient aliases are resolved before GitHub lookup, including with -k.
+users add checks SSH keys and optional organization membership; --no-check allows offline additions.
+EOF
+}
+
+die() { printf 'sealpost: %s\n' "$*" >&2; exit 1; }
+require() { command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"; }
+
+choose_clipboard() {
+    if command -v pbcopy >/dev/null 2>&1 && command -v pbpaste >/dev/null 2>&1; then
+        clipboard_backend=mac
+    elif command -v wl-copy >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1; then
+        clipboard_backend=wayland
+    elif command -v xclip >/dev/null 2>&1; then
+        clipboard_backend=xclip
+    else
+        die 'No clipboard tool found (pbcopy/pbpaste, wl-copy/wl-paste, or xclip); use -p and stdin or a file.'
+    fi
+}
+
+clipboard_read() {
+    case "$clipboard_backend" in
+        mac) pbpaste ;;
+        wayland) wl-paste --no-newline ;;
+        xclip) xclip -selection clipboard -out ;;
+    esac
+}
+
+clipboard_write() {
+    case "$clipboard_backend" in
+        mac) pbcopy ;;
+        wayland) wl-copy ;;
+        xclip) xclip -selection clipboard -in ;;
+    esac
+}
+
+clear_clipboard_later() {
+    local started
+    # The hash travels over stdin; argv and environment contain no secret data.
+    # FD 3 acknowledges startup, then closes so this returns before the delay.
+    # shellcheck disable=SC2016 # Expanded by the detached shell, not this one.
+    started=$(printf '%s\n' "$hash" | nohup bash -c '
+        set -euo pipefail
+        IFS= read -r expected || exit 1
+        exec </dev/null
+        backend=$1 hash_tool=$2
+        read_clipboard() {
+            case "$backend" in
+                mac) pbpaste ;;
+                wayland) wl-paste --no-newline ;;
+                xclip) xclip -selection clipboard -out ;;
+            esac
+        }
+        hash_clipboard() {
+            if [ "$hash_tool" = shasum ]; then shasum -a 256; else sha256sum; fi
+        }
+        printf "ready\n" >&3
+        exec 3>&-
+        sleep 30
+        current=$(read_clipboard | hash_clipboard) || exit 1
+        [ "$current" = "$expected" ] || exit 0
+        case "$backend" in
+            mac) printf "" | pbcopy ;;
+            wayland) printf "" | wl-copy ;;
+            xclip) printf "" | xclip -selection clipboard -in ;;
+        esac
+    ' sealpost-clipboard "$clipboard_backend" "$hash_tool" 3>&1 >/dev/null 2>&1 &
+    )
+    [ "$started" = ready ]
+}
+
+supported_keys() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            'ssh-ed25519 '*|'ssh-rsa '*) printf '%s\n' "$line" ;;
+        esac
+    done
+}
+
+filter_age_warning() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            'age: warning: the encrypted file could be decrypted by a future quantum computer, see https://age-encryption.org/pq-warning') ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done
+}
+
+run_age() {
+    local diagnostics status=0
+    # Capture only diagnostics; payload goes straight to the original stdout
+    # (or age's -o file). Preserve age's status independently of the filter.
+    {
+        diagnostics=$(age "$@" 2>&1 1>&3; status=$?; printf '.'; exit "$status") || status=$?
+    } 3>&1
+    diagnostics=${diagnostics%.}
+    if [ -n "$diagnostics" ]; then
+        printf '%s' "$diagnostics" | filter_age_warning >&2
+    fi
+    return "$status"
+}
+
+# Keep cleanup in the calling shell so signals cannot leave a writer behind.
+write_output() {
+    local out=$1 force=$2 operation=$3 dir temp='' status
+    shift 3
+    [ "$out" != '-' ] || die '-o requires a file path, not stdout (-).'
+    if [ "$force" -eq 0 ]; then
+        [ ! -e "$out" ] && [ ! -L "$out" ] || die "Output already exists: $out (use --force)."
+    fi
+    case "$out" in */*) ;; *) out=./$out ;; esac
+    dir=${out%/*}
+    [ -n "$dir" ] || dir=/
+    trap 'rm -f -- "$temp"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    temp=$(umask 077; mktemp "$dir/.sealpost.XXXXXX") || die "Could not create output: $out"
+    run_age -o "$temp" "$@" || {
+        status=$?
+        printf 'sealpost: %s failed.\n' "$operation" >&2
+        if [ "$operation" = Decryption ]; then exit 1; fi
+        exit "$status"
+    }
+    chmod 600 "$temp" || die "Could not set output permissions: $out"
+    if [ "$force" -eq 0 ]; then
+        ln "$temp" "$out" || die "Could not create output: $out"
+    else
+        mv -f -- "$temp" "$out" || die "Could not create output: $out"
+    fi
+    rm -f -- "$temp"
+    trap - EXIT INT TERM HUP
+}
+
+decrypt_file() {
+    local out=$1 force=$2
+    shift 2
+    write_output "$out" "$force" Decryption -d "${age_args[@]}" "$@"
+    printf 'Decrypted -> %s\n' "$out" >&2
+}
+
+# Sets user_keys for the caller after the same checks used by send.
+fetch_user_keys() {
+    local login=$1 org=${SEALPOST_ORG-}
+    require gh
+    if [ -n "$org" ] && ! gh api "orgs/$org/members/$login" >/dev/null 2>&1; then
+        die "$login is not a member of $org (or membership could not be verified)."
+    fi
+    user_keys=$(gh api "users/$login/keys" --jq '.[].key') || die "Could not fetch SSH keys for $login."
+    user_keys=$(printf '%s\n' "$user_keys" | supported_keys) || die "Could not filter SSH keys for $login."
+    [ -n "$user_keys" ] || die "No supported SSH keys (ssh-ed25519 or ssh-rsa) for $login."
+}
+
+# ASCII-only name check without regex ranges or locale changes.
+# $2 lists extra allowed characters.
+ASCII_ALNUM=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+valid_name_chars() {
+    case "$1" in
+        ''|[!$ASCII_ALNUM]*) return 1 ;;
+        *[!$ASCII_ALNUM"$2"]*) return 1 ;;
+    esac
+}
+
+# Parse an entry into the caller's entry_alias, entry_login, and entry_name.
+# Blank lines and comments are skipped; malformed entries are reported.
+parse_user_entry() {
+    local line=$1
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case "$line" in ''|'#'*) return 1 ;; esac
+    IFS=$' \t' read -r entry_alias entry_login entry_name <<< "$line"
+    valid_name_chars "$entry_alias" ._- || die "Invalid user alias: $entry_alias"
+    valid_directory_login "$entry_login" || die "Invalid GitHub login: $entry_login"
+}
+
+valid_directory_login() {
+    valid_name_chars "$1" - &&
+        [ "${#1}" -le 39 ] && [[ "$1" != *- && "$1" != *--* ]]
+}
+
+lookup_user() {
+    local alias=$1 users_file=${SEALPOST_USERS:-$HOME/.config/sealpost/users}
+    local line entry_alias entry_login entry_name
+    [ -e "$users_file" ] || return 1
+    [ -f "$users_file" ] && [ -r "$users_file" ] || die "Could not read users file: $users_file"
+    while IFS= read -r line || [ -n "$line" ]; do
+        if parse_user_entry "$line" && [ "$entry_alias" = "$alias" ]; then
+            resolved_login=$entry_login
+            return 0
+        fi
+    done < "$users_file"
+    return 1
+}
+
+list_users() {
+    local users_file=$1 line entry_alias entry_login entry_name
+    local alias_width=0 login_width=0 count=0
+    if [ -e "$users_file" ]; then
+        [ -f "$users_file" ] && [ -r "$users_file" ] || die "Could not read users file: $users_file"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if parse_user_entry "$line"; then
+                count=$((count + 1))
+                if [ "${#entry_alias}" -gt "$alias_width" ]; then alias_width=${#entry_alias}; fi
+                if [ "${#entry_login}" -gt "$login_width" ]; then login_width=${#entry_login}; fi
+            fi
+        done < "$users_file"
+    fi
+    if [ "$count" -eq 0 ]; then
+        printf 'No users yet. Add one: sealpost users add <alias> <github-login> [name]\n'
+        return
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        if parse_user_entry "$line"; then
+            printf '%-*s  %-*s  %s\n' "$alias_width" "$entry_alias" "$login_width" "$entry_login" "$entry_name"
+        fi
+    done < "$users_file"
+}
+
+# A subshell keeps the cleanup trap scoped to this atomic rewrite.
+rewrite_users() (
+    local users_file=$1 action=$2 alias=$3 login=$4 name=$5
+    local dir temp line entry_alias entry_login entry_name
+    case "$users_file" in */*) ;; *) users_file=./$users_file ;; esac
+    dir=${users_file%/*}
+    [ -n "$dir" ] || dir=/
+    mkdir -p -- "$dir" || die "Could not create users directory: $dir"
+    chmod 700 "$dir" || die "Could not set users directory permissions: $dir"
+    temp=$(umask 077; mktemp "$dir/.users.XXXXXX") || die 'Could not create temporary users file.'
+    trap 'rm -f -- "$temp"' EXIT
+    chmod 600 "$temp" || die 'Could not set users file permissions.'
+    if [ -e "$users_file" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            if parse_user_entry "$line" && [ "$entry_alias" = "$alias" ]; then continue; fi
+            printf '%s\n' "$line" >> "$temp" || die 'Could not write users file.'
+        done < "$users_file"
+    fi
+    if [ "$action" = add ]; then
+        printf '%s %s%s\n' "$alias" "$login" "${name:+ $name}" >> "$temp" || die 'Could not write users file.'
+    fi
+    mv -f -- "$temp" "$users_file" || die 'Could not replace users file.'
+)
+
+users_command() {
+    local users_file=${SEALPOST_USERS:-$HOME/.config/sealpost/users}
+    local action=${1-} force=0 check=1 alias login name user_keys resolved_login word
+    local args=()
+    case "$action" in
+        '') list_users "$users_file"; return ;;
+        -h|--help) usage; return ;;
+        add|rm) shift ;;
+        *) die "Unknown users command: $action" ;;
+    esac
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --force) [ "$action" = add ] || die '--force is only supported by users add.'; force=1; shift ;;
+            --no-check) [ "$action" = add ] || die '--no-check is only supported by users add.'; check=0; shift ;;
+            --) shift; args+=("$@"); break ;;
+            -*) die "Unknown users option: $1" ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    [ "${#args[@]}" -gt 0 ] || die "users $action requires an alias."
+    alias=${args[0]}
+    valid_name_chars "$alias" ._- || die "Invalid user alias: $alias"
+    if [ "$action" = rm ]; then
+        [ "${#args[@]}" -eq 1 ] || die 'users rm accepts only one alias.'
+        lookup_user "$alias" || die "Unknown user alias: $alias"
+        rewrite_users "$users_file" rm "$alias" '' ''
+        return
+    fi
+    [ "${#args[@]}" -ge 2 ] || die 'users add requires a GitHub login.'
+    login=${args[1]}
+    valid_directory_login "$login" || die "Invalid GitHub login: $login"
+    if lookup_user "$alias" && [ "$force" -eq 0 ]; then
+        die "User alias already exists: $alias (use --force)."
+    fi
+    # Check each word before joining: bash 3.2 turns newlines into spaces in ${args[*]:2}.
+    for word in "${args[@]:2}"; do
+        case "$word" in *"$NL"*|*"$CR"*) die 'User names must fit on one line.' ;; esac
+    done
+    name=${args[*]:2}
+    if [ "$check" -eq 1 ]; then
+        fetch_user_keys "$login"
+        if [ -z "$name" ]; then
+            name=$(gh api "users/$login" --jq .name) || die "Could not fetch name for $login."
+            [ "$name" != null ] || name=''
+            case "$name" in *"$NL"*|*"$CR"*) die 'User names must fit on one line.' ;; esac
+        fi
+    fi
+    rewrite_users "$users_file" add "$alias" "$login" "$name"
+}
+
+valid_file_name() {
+    case "$1" in
+        ''|.|..|*/*|*"$NL"*|*"$CR"*) return 1 ;;
+    esac
+}
+
+# Set gist_id only for the supported URL forms or a bare hexadecimal ID.
+parse_gist_id() {
+    local value=$1 owner
+    case "$value" in
+        https://gist.github.com/*)
+            value=${value#https://gist.github.com/}
+            case "$value" in
+                */*) owner=${value%%/*}; valid_directory_login "$owner" || return 1; value=${value#*/} ;;
+            esac ;;
+    esac
+    case "$value" in ''|*[!0123456789abcdefABCDEF]*) return 1 ;; esac
+    [ "${#value}" -ge 20 ] && [ "${#value}" -le 40 ] || return 1
+    gist_id=$value
+}
+
+report_gist_owner() {
+    local owner=$1 users_file=${SEALPOST_USERS:-$HOME/.config/sealpost/users}
+    local line entry_alias entry_login entry_name alias='' folded
+    folded=$(printf '%s' "$owner" | tr '[:upper:]' '[:lower:]')
+    if [ -e "$users_file" ]; then
+        [ -f "$users_file" ] && [ -r "$users_file" ] || die "Could not read users file: $users_file"
+        while IFS= read -r line || [ -n "$line" ]; do
+            if parse_user_entry "$line" &&
+                [ "$(printf '%s' "$entry_login" | tr '[:upper:]' '[:lower:]')" = "$folded" ]; then
+                alias=$entry_alias
+                break
+            fi
+        done < "$users_file"
+    fi
+    printf 'From %s%s\n' "$owner" "${alias:+ ($alias)}" >&2
+}
+
+share_ciphertext() {
+    local url='' gh_output line autoburn=${SEALPOST_AUTOBURN-1d}
+    require gh
+    # gh prints progress lines; keep them only for error reports.
+    gh_output=$(printf '%s\n' "$armored" | gh gist create --desc sealpost --filename secret.age - 2>&1) || {
+        printf '%s\n' "$gh_output" >&2
+        die 'Could not create secret gist.'
+    }
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in https://gist.github.com/*) url=$line ;; esac
+    done <<< "$gh_output"
+    [ -n "$url" ] || die 'GitHub returned no gist URL.'
+    if [ -t 1 ] && [ "$print_output" -eq 0 ]; then
+        choose_clipboard
+        printf '%s\n' "$url" | clipboard_write || die 'Could not copy gist URL to clipboard.'
+        printf 'Secret gist for %s, link copied: %s\n' "${recipients[*]}" "$url" >&2
+    else
+        printf '%s\n' "$url"
+        printf 'Secret gist for %s: %s\n' "${recipients[*]}" "$url" >&2
+    fi
+    printf 'They run: sealpost recv <link>   Later you run: sealpost burn <link>\n' >&2
+    # Auto-burn: quietly delete own sealpost gists older than SEALPOST_AUTOBURN
+    # (default 1d; "off" disables). Runs detached so sending never waits on it.
+    case "$autoburn" in
+        ''|off|0) ;;
+        *) (burn_gists --older-than "$autoburn") </dev/null >/dev/null 2>&1 & ;;
+    esac
+}
+
+burn_gists() {
+    local gist_id value ids count=0 seen="" duration="" number unit secs
+    [ "$#" -gt 0 ] || die 'burn requires a gist URL or ID, or --all or --older-than <N><m|h|d>.'
+    require gh
+    if [ "$1" = --all ]; then
+        [ "$#" -eq 1 ] || die 'burn --all accepts no other arguments.'
+        ids=$(gh api --paginate gists --jq '.[] | select(.description=="sealpost") | .id') || die 'Could not list gists.'
+    elif [ "$1" = --older-than ]; then
+        [ "$#" -eq 2 ] || die 'burn --older-than requires only a duration.'
+        duration=$2
+        number=${duration%?}
+        unit=${duration#"$number"}
+        case "$number" in ''|*[!0123456789]*) die 'Invalid duration.' ;; esac
+        # Normalize decimal notation for jq.
+        while [ "${number#0}" != "$number" ]; do number=${number#0}; done
+        [ -n "$number" ] || die 'Invalid duration.'
+        case "$unit" in
+            m) secs=60 ;;
+            h) secs=3600 ;;
+            d) secs=86400 ;;
+            *) die 'Invalid duration.' ;;
+        esac
+        # Let jq multiply the validated decimal value, avoiding shell integer overflow.
+        ids=$(gh api --paginate gists --jq ".[] | select(.description==\"sealpost\" and ((.created_at|fromdateiso8601) < (now - ($number * $secs)))) | .id") || die 'Could not list gists.'
+    else
+        ids=''
+        # Validate all inputs before deleting any gist.
+        for value in "$@"; do
+            parse_gist_id "$value" || die "Invalid gist URL or ID: $value"
+            ids=$ids$gist_id$'\n'
+        done
+    fi
+    while IFS= read -r gist_id; do
+        [ -n "$gist_id" ] || continue
+        parse_gist_id "$gist_id" || die 'GitHub returned an invalid gist ID.'
+        case "$NL$seen" in *"$NL$gist_id$NL"*) continue ;; esac
+        seen=$seen$gist_id$NL
+        gh gist delete "$gist_id" --yes || die "Could not delete gist: $gist_id"
+        count=$((count + 1))
+    done <<< "$ids"
+    if [ -n "$duration" ]; then
+        printf 'Deleted %s gist(s) older than %s.\n' "$count" "$duration" >&2
+    else
+        printf 'Deleted %s gist(s).\n' "$count" >&2
+    fi
+}
+
+send_secret() {
+    local keys_file='' print_output=0 keys='' login user_keys secret armored resolved_login recipient
+    local file='' out='' force=0 input_path status share=0 name size
+    local logins=() recipients=() resolved_logins=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --share) share=1; shift ;;
+            -k) [ "$#" -ge 2 ] || die '-k requires a public keys file.'; keys_file=$2; shift 2 ;;
+            -f) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-f requires a file path.'; [ -z "$file" ] || die 'send accepts only one -f file.'; file=$2; shift 2 ;;
+            -o) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-o requires an output path.'; out=$2; shift 2 ;;
+            --force) force=1; shift ;;
+            -p) print_output=1; shift ;;
+            -h|--help) usage; return ;;
+            --) shift; logins+=("$@"); break ;;
+            -*) die "Unknown send option: $1" ;;
+            *) logins+=("$1"); shift ;;
+        esac
+    done
+    [ "${#logins[@]}" -gt 0 ] || die 'send requires at least one GitHub login.'
+    [ -n "$file" ] || [ -z "$out" ] || die 'send -o requires -f.'
+    if [ "$share" -eq 1 ]; then
+        [ -z "$out" ] && [ "$force" -eq 0 ] || die '--share cannot be used with -o or --force.'
+        require gh
+    fi
+    for recipient in "${logins[@]}"; do
+        if lookup_user "$recipient"; then
+            recipients+=("$recipient ($resolved_login)")
+        else
+            resolved_login=$recipient
+            recipients+=("$recipient")
+        fi
+        # Keep resolved logins separate from labels used in status messages.
+        resolved_logins+=("$resolved_login")
+    done
+    logins=("${resolved_logins[@]}")
+    require age
+    if [ -n "$keys_file" ]; then
+        keys=$(supported_keys < "$keys_file") || die "Could not read keys file: $keys_file"
+        [ -n "$keys" ] || die 'No supported SSH keys (ssh-ed25519 or ssh-rsa) in keys file.'
+    else
+        require gh
+        for login in "${logins[@]}"; do
+            valid_directory_login "$login" || die "Invalid GitHub login: $login"
+            fetch_user_keys "$login"
+            keys="${keys}${user_keys}"$'\n'
+        done
+    fi
+    if [ -n "$file" ]; then
+        if [ "$share" -eq 1 ]; then
+            case "$file" in /*) ;; *) file=./$file ;; esac
+        fi
+        [ -f "$file" ] && [ -r "$file" ] || die "Could not read input file: $file"
+        if [ "$share" -eq 1 ]; then
+            name=${file##*/}
+            valid_file_name "$name" || die 'Invalid shared file basename.'
+            size=$(wc -c < "$file") || die 'Could not determine file size.'
+            [ "$size" -le 5242880 ] || die 'too large for a gist; send it with -f without --share'
+            armored=$({ printf 'sealpost-file %s\n' "$name"; cat -- "$file"; } |
+                run_age -a -R <(printf '%s\n' "$keys")) || die 'Encryption failed.'
+            share_ciphertext
+            return
+        fi
+        out=${out:-./${file##*/}.age}
+        [ ! "$file" -ef "$out" ] || die 'Input and output must be different files.'
+        input_path=$file
+        # Prefix relative paths so age never interprets the filename as an option.
+        case "$file" in /*) ;; *) file=./$file ;; esac
+        write_output "$out" "$force" Encryption -R <(printf '%s\n' "$keys") "$file" || return $?
+        printf 'Encrypted %s for %s -> %s\n' "$input_path" "${recipients[*]}" "$out" >&2
+        return
+    fi
+    if [ -t 0 ]; then
+        printf 'Secret: ' >&2
+        IFS= read -rs secret || [ -n "$secret" ] || die 'Could not read secret.'
+        printf '\n' >&2
+    else
+        # A sentinel preserves trailing newlines through command substitution.
+        secret=$(cat && printf '.') || die 'Could not read secret from stdin.'
+        secret=${secret%.}
+    fi
+    [ -n "$secret" ] || die 'Refusing to encrypt an empty secret.'
+    if [ "$share" -eq 1 ]; then secret="sealpost-text$NL$secret"; fi
+    armored=$(printf '%s' "$secret" | run_age -a -R <(printf '%s\n' "$keys")) || {
+        status=$?
+        printf 'sealpost: Encryption failed.\n' >&2
+        return "$status"
+    }
+    if [ "$share" -eq 1 ]; then
+        share_ciphertext
+        return
+    fi
+    if [ -t 1 ] && [ "$print_output" -eq 0 ]; then
+        choose_clipboard
+        printf '%s\n' "$armored" | clipboard_write || die 'Could not copy ciphertext to clipboard.'
+        printf 'Encrypted for %s, copied to clipboard. Recipient runs: sealpost recv\n' "${recipients[*]}" >&2
+    else
+        printf '%s\n' "$armored"
+    fi
+}
+
+extract_block() {
+    local line block='' inside=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        if [ "$line" = '-----BEGIN AGE ENCRYPTED FILE-----' ]; then inside=1; fi
+        if [ "$inside" -eq 1 ]; then
+            block=$block$line$'\n'
+            if [ "$line" = '-----END AGE ENCRYPTED FILE-----' ]; then
+                printf '%s' "$block"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+recv_secret() {
+    local print_output=0 file='' identity pub first_line armored secret
+    local out='' force=0 name hash_tool hash gist_id='' owner truncated raw_url
+    local temp='' payload_temp=''
+    local identities=() age_args=() inputs=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -i) [ "$#" -ge 2 ] || die '-i requires an identity file.'; identities+=("$2"); shift 2 ;;
+            -o) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-o requires an output path.'; out=$2; shift 2 ;;
+            --force) force=1; shift ;;
+            -p) print_output=1; shift ;;
+            -h|--help) usage; return ;;
+            --) shift; inputs+=("$@"); break ;;
+            -*) die "Unknown recv option: $1" ;;
+            *) inputs+=("$1"); shift ;;
+        esac
+    done
+    [ "${#inputs[@]}" -le 1 ] || die 'recv accepts at most one input file.'
+    if [ "${#inputs[@]}" -eq 1 ]; then file=${inputs[0]}; fi
+    require age
+    if [ "${#identities[@]}" -eq 0 ]; then
+        if [ -n "${SEALPOST_IDENTITY-}" ]; then
+            identities+=("$SEALPOST_IDENTITY")
+        else
+            for pub in "$HOME"/.ssh/*.pub; do
+                [ -f "$pub" ] && [ -f "${pub%.pub}" ] || continue
+                first_line=''
+                IFS= read -r first_line < "$pub" || [ -n "$first_line" ] || continue
+                case "$first_line" in
+                    'ssh-ed25519 '*|'ssh-rsa '*) identities+=("${pub%.pub}") ;;
+                esac
+            done
+        fi
+    fi
+    [ "${#identities[@]}" -gt 0 ] || die 'No SSH identities found; use -i or SEALPOST_IDENTITY.'
+    for identity in "${identities[@]}"; do age_args+=(-i "$identity"); done
+    if [ -n "$file" ] && [ ! -e "$file" ] && parse_gist_id "$file"; then
+        require gh
+        owner=$(gh api "gists/$gist_id" --jq .owner.login) || die 'Could not fetch gist owner.'
+        report_gist_owner "$owner"
+        truncated=$(gh api "gists/$gist_id" --jq '.files["secret.age"].truncated') || die 'Could not fetch gist metadata.'
+        [ "$truncated" = true ] || [ "$truncated" = false ] || die 'Gist has no secret.age file.'
+        if [ "$truncated" = true ]; then
+            require curl
+            raw_url=$(gh api "gists/$gist_id" --jq '.files["secret.age"].raw_url') || die 'Could not fetch gist raw URL.'
+            armored=$(curl -fsSL --max-filesize 8388608 "$raw_url") || die 'Could not download gist ciphertext.'
+        else
+            armored=$(gh api "gists/$gist_id" --jq '.files["secret.age"].content') || die 'Could not fetch gist ciphertext.'
+        fi
+        trap 'rm -f -- "$temp" "$payload_temp"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        temp=$(umask 077; mktemp './.sealpost.XXXXXX') || die 'Could not create private output.'
+        printf '%s\n' "$armored" | run_age -d "${age_args[@]}" -o "$temp" || die 'Decryption failed.'
+        first_line=''
+        IFS= read -r first_line < "$temp" || :
+        case "$first_line" in
+            'sealpost-file '*)
+                name=${first_line#sealpost-file }
+                valid_file_name "$name" || die 'Invalid shared file basename.'
+                out=${out:-./$name} ;;
+            sealpost-text) ;;
+            *) die 'Unknown shared payload' ;;
+        esac
+        if [ -n "$out" ]; then
+            [ "$out" != '-' ] || die '-o requires a file path, not stdout (-).'
+            # Stage in the destination directory for atomic publication.
+            case "$out" in */*) ;; *) out=./$out ;; esac
+            payload_temp=$(umask 077; mktemp "${out%/*}/.sealpost.XXXXXX") || die "Could not create output: $out"
+            tail -n +2 "$temp" > "$payload_temp" || die 'Could not extract shared file.'
+            chmod 600 "$payload_temp" || die 'Could not set output permissions.'
+            if [ "$force" -eq 0 ]; then
+                [ ! -e "$out" ] && [ ! -L "$out" ] || die "Output already exists: $out (use --force)."
+                ln "$payload_temp" "$out" || die "Could not create output: $out"
+            else
+                mv -f -- "$payload_temp" "$out" || die "Could not create output: $out"
+            fi
+            rm -f -- "$temp" "$payload_temp"
+            trap - EXIT INT TERM HUP
+            printf 'Decrypted -> %s\n' "$out" >&2
+            return
+        fi
+        # Preserve trailing newlines, then remove staging before clipboard work.
+        secret=$(tail -n +2 "$temp" && printf '.') || die 'Could not read decrypted text.'
+        secret=${secret%.}
+        rm -f -- "$temp"
+        trap - EXIT INT TERM HUP
+    elif [ -n "$file" ]; then
+        first_line=''
+        IFS= read -r first_line < "$file" || die "Could not read input file: $file"
+        if [ "$first_line" = 'age-encryption.org/v1' ]; then
+            if [ -z "$out" ]; then
+                name=${file##*/}
+                case "$name" in
+                    *.age) out=./${name%.age} ;;
+                    *) die 'Binary input without an .age suffix requires -o.' ;;
+                esac
+            fi
+            [ ! "$file" -ef "$out" ] || die 'Input and output must be different files.'
+            case "$file" in /*) ;; *) file=./$file ;; esac
+            decrypt_file "$out" "$force" "$file"
+            return
+        fi
+        [ -z "$out" ] || [ ! "$file" -ef "$out" ] || die 'Input and output must be different files.'
+        armored=$(extract_block < "$file") || die 'Could not read a complete age armor block from file.'
+    elif [ ! -t 0 ]; then
+        armored=$(extract_block) || die 'No complete age armor block found in stdin.'
+    else
+        choose_clipboard
+        armored=$(clipboard_read | extract_block) || die 'Could not read a complete age armor block from clipboard.'
+    fi
+    if [ -n "$out" ]; then
+        decrypt_file "$out" "$force" <<< "$armored"
+        return
+    fi
+    if [ -z "$gist_id" ]; then
+        secret=$(printf '%s\n' "$armored" | run_age -d "${age_args[@]}" && printf '.') || die 'Decryption failed.'
+        secret=${secret%.}
+    fi
+    if [ -t 1 ] && [ "$print_output" -eq 0 ]; then
+        choose_clipboard
+        if command -v sha256sum >/dev/null 2>&1; then
+            hash_tool=sha256sum
+            hash=$(printf '%s' "$secret" | sha256sum) || die 'Could not hash clipboard content.'
+        else
+            require shasum
+            hash_tool=shasum
+            hash=$(printf '%s' "$secret" | shasum -a 256) || die 'Could not hash clipboard content.'
+        fi
+        printf '%s' "$secret" | clipboard_write || die 'Could not copy plaintext to clipboard.'
+        if ! clear_clipboard_later; then
+            printf '' | clipboard_write
+            die 'Could not schedule clipboard cleanup.'
+        fi
+        printf 'Decrypted, copied to clipboard, cleared in 30s\n' >&2
+    else
+        printf '%s' "$secret"
+    fi
+}
+
+case "${1-}" in
+    --version) printf 'sealpost %s\n' "$VERSION" ;;
+    ''|-h|--help) usage ;;
+    send) shift; send_secret "$@" ;;
+    recv) shift; recv_secret "$@" ;;
+    burn) shift; burn_gists "$@" ;;
+    users) shift; users_command "$@" ;;
+    *) die "Unknown command: $1 (use --help)." ;;
+esac
