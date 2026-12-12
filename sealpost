@@ -52,6 +52,7 @@ choose_clipboard() {
     elif command -v xclip >/dev/null 2>&1; then
         clipboard_backend=xclip
     else
+        [ "${1-}" != optional ] || return 1
         die 'No clipboard tool found (pbcopy/pbpaste, wl-copy/wl-paste, or xclip); use -p and stdin or a file.'
     fi
 }
@@ -163,6 +164,7 @@ write_output() {
         exit "$status"
     }
     chmod 600 "$temp" || die "Could not set output permissions: $out"
+    [ ! -d "$out" ] || die "Output is a directory: $out"
     if [ "$force" -eq 0 ]; then
         ln "$temp" "$out" || die "Could not create output: $out"
     else
@@ -186,7 +188,7 @@ fetch_user_keys() {
     if [ -n "$org" ] && ! gh api "orgs/$org/members/$login" >/dev/null 2>&1; then
         die "$login is not a member of $org (or membership could not be verified)."
     fi
-    user_keys=$(gh api "users/$login/keys" --jq '.[].key') || die "Could not fetch SSH keys for $login."
+    user_keys=$(gh api "users/$login/keys" --paginate --jq '.[].key') || die "Could not fetch SSH keys for $login."
     user_keys=$(printf '%s\n' "$user_keys" | supported_keys) || die "Could not filter SSH keys for $login."
     [ -n "$user_keys" ] || die "No supported SSH keys (ssh-ed25519 or ssh-rsa) for $login."
 }
@@ -263,8 +265,10 @@ rewrite_users() (
     case "$users_file" in */*) ;; *) users_file=./$users_file ;; esac
     dir=${users_file%/*}
     [ -n "$dir" ] || dir=/
-    mkdir -p -- "$dir" || die "Could not create users directory: $dir"
-    chmod 700 "$dir" || die "Could not set users directory permissions: $dir"
+    if [ ! -d "$dir" ]; then
+        mkdir -p -- "$dir" || die "Could not create users directory: $dir"
+        chmod 700 "$dir" || die "Could not set users directory permissions: $dir"
+    fi
     temp=$(umask 077; mktemp "$dir/.users.XXXXXX") || die 'Could not create temporary users file.'
     trap 'rm -f -- "$temp"' EXIT
     chmod 600 "$temp" || die 'Could not set users file permissions.'
@@ -380,9 +384,8 @@ share_ciphertext() {
         case "$line" in https://gist.github.com/*) url=$line ;; esac
     done <<< "$gh_output"
     [ -n "$url" ] || die 'GitHub returned no gist URL.'
-    if [ -t 1 ] && [ "$print_output" -eq 0 ]; then
-        choose_clipboard
-        printf '%s\n' "$url" | clipboard_write || die 'Could not copy gist URL to clipboard.'
+    if [ -t 1 ] && [ "$print_output" -eq 0 ] && choose_clipboard optional &&
+        printf '%s\n' "$url" | clipboard_write; then
         printf 'Secret gist for %s, link copied: %s\n' "${recipients[*]}" "$url" >&2
     else
         printf '%s\n' "$url"
@@ -633,6 +636,7 @@ recv_secret() {
             payload_temp=$(umask 077; mktemp "${out%/*}/.sealpost.XXXXXX") || die "Could not create output: $out"
             tail -n +2 "$temp" > "$payload_temp" || die 'Could not extract shared file.'
             chmod 600 "$payload_temp" || die 'Could not set output permissions.'
+            [ ! -d "$out" ] || die "Output is a directory: $out"
             if [ "$force" -eq 0 ]; then
                 [ ! -e "$out" ] && [ ! -L "$out" ] || die "Output already exists: $out (use --force)."
                 ln "$payload_temp" "$out" || die "Could not create output: $out"

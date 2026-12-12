@@ -178,6 +178,25 @@ no_output_temps() {
     done
 }
 
+force_directory_output() (
+    local out operation
+    cd "$test_dir/files" || return 1
+    mkdir output-dir || return 1
+    ln -s output-dir output-link || return 1
+    for out in "$PWD/output-dir" "$PWD/output-link"; do
+        for operation in send recv; do
+            if [ "$operation" = send ]; then
+                if "$script" send -k "$test_dir/ed25519.pub" -f "$test_dir/plain" --force -o "$out" colleague 2> "$test_dir/error"; then return 1; fi
+            else
+                if "$script" recv -i "$test_dir/ed25519" --force -o "$out" random.bin.age 2> "$test_dir/error"; then return 1; fi
+            fi
+            grep -Fxq "sealpost: Output is a directory: $out" "$test_dir/error" &&
+                [ -z "$(ls -A output-dir)" ] && no_output_temps || return 1
+        done
+    done
+)
+check 'force rejects directories and directory symlinks without leaving output' force_directory_output
+
 failed_file_decryption() (
     cd "$test_dir/files" || return 1
     if "$script" recv -i "$test_dir/wrong" -o failed.bin random.bin.age 2> "$test_dir/error"; then
@@ -303,6 +322,18 @@ users_directory() {
 }
 check 'users add/list/duplicate/force/rm and private permissions' users_directory
 
+existing_users_parent() (
+    mkdir "$test_dir/existing-users" || return 1
+    chmod 755 "$test_dir/existing-users" || return 1
+    cd "$test_dir/existing-users" || return 1
+    SEALPOST_USERS=users "$script" users add --no-check friend friend-gh &&
+        SEALPOST_USERS=users "$script" users rm friend || return 1
+    local mode
+    mode=$(stat -f '%Lp' . 2>/dev/null) || mode=$(stat -c '%a' .) || return 1
+    [ "$mode" = 755 ] && private_mode users
+)
+check 'users rewrite preserves existing parent directory permissions' existing_users_parent
+
 alias_offline_send() {
     ./sealpost send -k "$test_dir/ed25519.pub" -p alice < "$test_dir/plain" > "$test_dir/alias.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/alias.armor" > "$test_dir/result" &&
@@ -344,6 +375,9 @@ case "$2" in
     orgs/example-org/members/outsider) exit 1 ;;
     orgs/example-org/members/*) exit 0 ;;
     users/unsupported/keys) cat "$GH_TEST_UNSUPPORTED" ;;
+    users/paged/keys)
+        cat "$GH_TEST_UNSUPPORTED"
+        case " $* " in *' --paginate '*) cat "$GH_TEST_KEY" ;; esac ;;
     users/*/keys) cat "$GH_TEST_KEY" ;;
     users/*) printf '%s\n' 'GitHub Name' ;;
     *) exit 1 ;;
@@ -363,11 +397,11 @@ EOF
     ./sealpost send -p online < "$test_dir/plain" > "$test_dir/online.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/online.armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result" || return 1
-    printf '%s\n' 'api orgs/example-org/members/github-login' 'api users/github-login/keys --jq .[].key' > "$test_dir/expected-gh"
+    printf '%s\n' 'api orgs/example-org/members/github-login' 'api users/github-login/keys --paginate --jq .[].key' > "$test_dir/expected-gh"
     cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG" || return 1
     : > "$GH_TEST_LOG"
     SEALPOST_ORG='' ./sealpost users add unrestricted outsider 'Explicit Name' || return 1
-    printf '%s\n' 'api users/outsider/keys --jq .[].key' > "$test_dir/expected-gh"
+    printf '%s\n' 'api users/outsider/keys --paginate --jq .[].key' > "$test_dir/expected-gh"
     cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG" || return 1
     : > "$GH_TEST_LOG"
     unset SEALPOST_ORG
@@ -378,6 +412,13 @@ EOF
     cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG"
 }
 check 'online validation, fetched name, alias lookup and configured org check' online_directory
+
+paginated_recipient_keys() {
+    PATH="$test_dir/mock-gh:$PATH" ./sealpost send -p paged < "$test_dir/plain" > "$test_dir/paged.armor" &&
+        ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/paged.armor" > "$test_dir/result" &&
+        cmp -s "$test_dir/plain" "$test_dir/result"
+}
+check 'recipient key lookup includes supported keys from later pages' paginated_recipient_keys
 
 unterminated_key_and_block() {
     printf '%s' "$(cat "$test_dir/ed25519.pub")" > "$test_dir/no-newline.pub"
@@ -481,6 +522,43 @@ gist_text_round_trip() (
 )
 check 'gist text, exact bytes, owner alias, truncated download and cleanup' gist_text_round_trip
 
+share_clipboard_fallback() (
+    local PATH="$gist_test_path" clipboard_test_mode
+    export PATH
+    # Exercise the real share function while controlling terminal/tool detection.
+    # shellcheck source=sealpost
+    source "$script" --version > /dev/null
+    # shellcheck disable=SC2317,SC2329 # Called by the sourced share function.
+    function [ { if test "$#" -eq 3 && test "$1" = -t; then return 0; fi; builtin [ "$@"; }
+    # shellcheck disable=SC2317,SC2329
+    command() {
+        case "$*" in
+            '-v pbcopy'|'-v pbpaste') test "$clipboard_test_mode" != missing ;;
+            '-v wl-copy'|'-v wl-paste'|'-v xclip') return 1 ;;
+            *) builtin command "$@" ;;
+        esac
+    }
+    # shellcheck disable=SC2317,SC2329
+    pbcopy() { cat > "$test_dir/copied-url"; test "$clipboard_test_mode" = working; }
+    local armored=fixture print_output=0 SEALPOST_AUTOBURN=1d
+    local recipients=(colleague)
+    for clipboard_test_mode in missing failing working; do
+        : > "$GIST_TEST_DIR/deleted"
+        share_ciphertext > "$test_dir/fallback-url" 2> "$test_dir/fallback-error" || return 1
+        if [ "$clipboard_test_mode" = working ]; then
+            [ ! -s "$test_dir/fallback-url" ] &&
+                grep -Fxq 'Secret gist for colleague, link copied: https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef' "$test_dir/fallback-error" || return 1
+        else
+            [ "$(cat "$test_dir/fallback-url")" = https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef ] &&
+                grep -Fxq 'Secret gist for colleague: https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef' "$test_dir/fallback-error" || return 1
+        fi
+        wait
+        grep -qx 0123456789abcdef0123456789abcdef "$GIST_TEST_DIR/deleted" || return 1
+    done
+    rm -f "$GIST_TEST_DIR/deleted"
+)
+check 'terminal share prints URL on missing or failing clipboard and still auto-burns' share_clipboard_fallback
+
 gist_file_round_trip() (
     local PATH="$gist_test_path" id=0123456789abcdef0123456789abcdef
     export PATH
@@ -493,6 +571,13 @@ gist_file_round_trip() (
     "$script" recv -i "$test_dir/ed25519" --force "$id" && private_mode random.bin || return 1
     "$script" recv -i "$test_dir/ed25519" -o 'chosen name' "$id" &&
         cmp -s "$test_dir/source/random.bin" 'chosen name' && private_mode 'chosen name' || return 1
+    local out
+    mkdir gist-output-dir && ln -s gist-output-dir gist-output-link || return 1
+    for out in "$PWD/gist-output-dir" "$PWD/gist-output-link"; do
+        if "$script" recv -i "$test_dir/ed25519" --force -o "$out" "$id" 2> "$test_dir/error"; then return 1; fi
+        grep -Fxq "sealpost: Output is a directory: $out" "$test_dir/error" &&
+            [ -z "$(ls -A gist-output-dir)" ] && no_output_temps || return 1
+    done
     # An existing file with the same spelling as an ID takes precedence.
     cp "$GIST_TEST_DIR/$id" "$id"
     "$script" recv -i "$test_dir/ed25519" -p "$id" > "$test_dir/local-result" 2> "$test_dir/local-error" &&
