@@ -2,7 +2,11 @@
 set -eu
 
 bin_dir=${PREFIX:-$HOME/.local}/bin
-url=https://raw.githubusercontent.com/truesysadmin/sealpost/${SEALPOST_REF:-main}/sealpost
+ref=${SEALPOST_REF:-main}
+case "$ref" in
+    ''|-*|*..*|*[!A-Za-z0-9._/-]*) printf 'sealpost: invalid SEALPOST_REF: %s\n' "$ref" >&2; exit 1 ;;
+esac
+url=https://raw.githubusercontent.com/truesysadmin/sealpost/$ref/sealpost
 mkdir -p "$bin_dir"
 temp=$(mktemp "$bin_dir/.sealpost.XXXXXX")
 trap 'rm -f "$temp"' 0
