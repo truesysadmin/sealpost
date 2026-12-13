@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: bash -n sealpost test.sh && sh -n install.sh
+      - run: shellcheck sealpost test.sh install.sh
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y age jq
+      - run: bash --version | head -1
+      - run: bash ./test.sh
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install age jq bash
+      - name: Test with system bash 3.2
+        run: /bin/bash --version | head -1 && /bin/bash ./test.sh
+      - name: Test with Homebrew bash 5.x
+        run: "$(brew --prefix)/bin/bash --version | head -1 && $(brew --prefix)/bin/bash ./test.sh"
