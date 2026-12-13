@@ -8,6 +8,15 @@ for tool in age ssh-keygen cmp jq; do
 done
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
+# Fail closed if a test accidentally reaches a real service or clipboard tool.
+mkdir "$test_dir/guard-bin"
+for guarded_tool in gh pbcopy pbpaste wl-copy wl-paste xclip; do
+    printf '#!/bin/sh\nexit 99\n' > "$test_dir/guard-bin/$guarded_tool"
+    chmod +x "$test_dir/guard-bin/$guarded_tool"
+done
+# Child scripts use the same Bash as the test runner.
+ln -s "$BASH" "$test_dir/guard-bin/bash"
+export PATH="$test_dir/guard-bin:$PATH"
 failures=0
 export SEALPOST_USERS="$test_dir/users-dir/users"
 
@@ -22,8 +31,17 @@ check() {
     fi
 }
 
-version_flag() { [ "$(./sealpost --version)" = 'sealpost 0.1.0' ]; }
-check 'version flag' version_flag
+version_output() {
+    local option
+    for option in --version version; do
+        ./sealpost "$option" > "$test_dir/version" 2> "$test_dir/error" || return 1
+        [ "$(cat "$test_dir/version")" = 'sealpost 0.2.0' ] &&
+            [ ! -s "$test_dir/error" ] || return 1
+    done
+    ./sealpost --help > "$test_dir/help" &&
+        [ "$(head -n 1 "$test_dir/help")" = 'sealpost 0.2.0' ]
+}
+check 'version command, flag and help header' version_output
 
 ssh-keygen -q -t ed25519 -N '' -f "$test_dir/ed25519"
 ssh-keygen -q -t rsa -b 2048 -N '' -f "$test_dir/rsa"
@@ -33,7 +51,7 @@ printf '%s' $'  secret with spaces, "quotes" and \'apostrophes\'\nsecond line wi
 
 round_trip() {
     local key=$1
-    ./sealpost send -k "$test_dir/$key.pub" -p colleague < "$test_dir/plain" > "$test_dir/armor" &&
+    ./sealpost send --no-share --share -k "$test_dir/$key.pub" -p colleague < "$test_dir/plain" > "$test_dir/armor" &&
         ./sealpost recv -i "$test_dir/$key" -p "$test_dir/armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result"
 }
@@ -42,14 +60,14 @@ check 'RSA round trip, exact bytes' round_trip rsa
 
 mixed_keys() {
     cat "$test_dir/ecdsa.pub" "$test_dir/ed25519.pub" > "$test_dir/mixed.pub" &&
-        ./sealpost send -k "$test_dir/mixed.pub" -p colleague < "$test_dir/plain" > "$test_dir/armor" &&
+        ./sealpost send --no-share -k "$test_dir/mixed.pub" -p colleague < "$test_dir/plain" > "$test_dir/armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p < "$test_dir/armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result"
 }
 check 'ECDSA skipped alongside ed25519' mixed_keys
 
 unsupported_keys() {
-    if ./sealpost send -k "$test_dir/ecdsa.pub" -p colleague < "$test_dir/plain" > "$test_dir/rejected" 2> "$test_dir/error"; then
+    if ./sealpost send --no-share -k "$test_dir/ecdsa.pub" -p colleague < "$test_dir/plain" > "$test_dir/rejected" 2> "$test_dir/error"; then
         return 1
     fi
     [ ! -s "$test_dir/rejected" ]
@@ -76,7 +94,7 @@ wrong_identity() {
 check 'wrong identity rejected' wrong_identity
 
 empty_secret() {
-    if ./sealpost send -k "$test_dir/ed25519.pub" -p colleague < /dev/null > "$test_dir/rejected" 2> "$test_dir/error"; then
+    if ./sealpost send --no-share -k "$test_dir/ed25519.pub" -p colleague < /dev/null > "$test_dir/rejected" 2> "$test_dir/error"; then
         return 1
     fi
     [ ! -s "$test_dir/rejected" ]
@@ -115,7 +133,7 @@ private_mode() {
 
 binary_round_trip() (
     cd "$test_dir/files" || return 1
-    "$script" send -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" colleague < /dev/null &&
+    "$script" send --no-share -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" colleague < /dev/null &&
         "$script" recv -i "$test_dir/ed25519" random.bin.age &&
         cmp -s "$test_dir/source/random.bin" random.bin &&
         private_mode random.bin
@@ -125,11 +143,11 @@ check '100 KB binary round trip, default names and mode 600' binary_round_trip
 send_overwrite() (
     cd "$test_dir/files" || return 1
     cp random.bin.age saved.age || return 1
-    if "$script" send -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" colleague 2> "$test_dir/error"; then
+    if "$script" send --no-share -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" colleague 2> "$test_dir/error"; then
         return 1
     fi
     cmp -s random.bin.age saved.age &&
-        "$script" send -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" --force colleague &&
+        "$script" send --no-share -k "$test_dir/ed25519.pub" -f "$test_dir/source/random.bin" --force colleague &&
         "$script" recv -i "$test_dir/ed25519" -o forced.bin random.bin.age &&
         cmp -s "$test_dir/source/random.bin" forced.bin
 )
@@ -186,7 +204,7 @@ force_directory_output() (
     for out in "$PWD/output-dir" "$PWD/output-link"; do
         for operation in send recv; do
             if [ "$operation" = send ]; then
-                if "$script" send -k "$test_dir/ed25519.pub" -f "$test_dir/plain" --force -o "$out" colleague 2> "$test_dir/error"; then return 1; fi
+                if "$script" send --no-share -k "$test_dir/ed25519.pub" -f "$test_dir/plain" --force -o "$out" colleague 2> "$test_dir/error"; then return 1; fi
             else
                 if "$script" recv -i "$test_dir/ed25519" --force -o "$out" random.bin.age 2> "$test_dir/error"; then return 1; fi
             fi
@@ -228,7 +246,7 @@ check 'armored output file, overwrite protection and mode 600' armored_output
 
 two_recipients() {
     cat "$test_dir/ed25519.pub" "$test_dir/wrong.pub" > "$test_dir/two.pub" &&
-        ./sealpost send -k "$test_dir/two.pub" -p alice bob < "$test_dir/plain" > "$test_dir/two.armor" &&
+        ./sealpost send --no-share -k "$test_dir/two.pub" -p alice bob < "$test_dir/plain" > "$test_dir/two.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/two.armor" > "$test_dir/first-result" &&
         ./sealpost recv -i "$test_dir/wrong" -p "$test_dir/two.armor" > "$test_dir/second-result" &&
         cmp -s "$test_dir/plain" "$test_dir/first-result" &&
@@ -237,12 +255,12 @@ two_recipients() {
 check 'two ed25519 recipients independently decrypt the same secret' two_recipients
 
 explicit_file_output() {
-    printf 'ignored stdin payload' | ./sealpost send -k "$test_dir/ed25519.pub" \
+    printf 'ignored stdin payload' | ./sealpost send --no-share -k "$test_dir/ed25519.pub" \
         -f "$test_dir/source/random.bin" -o "$test_dir/file with spaces.age" colleague &&
         ./sealpost recv -i "$test_dir/ed25519" -o "$test_dir/file with spaces" "$test_dir/file with spaces.age" &&
         cmp -s "$test_dir/source/random.bin" "$test_dir/file with spaces"
 }
-check 'explicit send output with spaces, stdin ignored' explicit_file_output
+check 'explicit send --no-share output with spaces, stdin ignored' explicit_file_output
 
 warning_filter() {
     local status
@@ -260,12 +278,12 @@ EOF
         'age: warning: the encrypted file could be decrypted by a future quantum computer, different warning' \
         'sealpost: Encryption failed.' > "$test_dir/expected-error"
     status=0
-    PATH="$test_dir/mock-bin:$PATH" ./sealpost send -k "$test_dir/ed25519.pub" -p colleague \
+    PATH="$test_dir/mock-bin:$PATH" ./sealpost send --no-share -k "$test_dir/ed25519.pub" -p colleague \
         < "$test_dir/plain" > "$test_dir/rejected" 2> "$test_dir/error" || status=$?
     [ "$status" -eq 42 ] && [ ! -s "$test_dir/rejected" ] &&
         cmp -s "$test_dir/expected-error" "$test_dir/error" || return 1
     status=0
-    PATH="$test_dir/mock-bin:$PATH" ./sealpost send -k "$test_dir/ed25519.pub" \
+    PATH="$test_dir/mock-bin:$PATH" ./sealpost send --no-share -k "$test_dir/ed25519.pub" \
         -f "$test_dir/source/random.bin" -o "$test_dir/failed-send.age" colleague \
         > "$test_dir/rejected" 2> "$test_dir/error" || status=$?
     [ "$status" -eq 42 ] && [ ! -s "$test_dir/rejected" ] &&
@@ -335,14 +353,14 @@ existing_users_parent() (
 check 'users rewrite preserves existing parent directory permissions' existing_users_parent
 
 alias_offline_send() {
-    ./sealpost send -k "$test_dir/ed25519.pub" -p alice < "$test_dir/plain" > "$test_dir/alias.armor" &&
+    ./sealpost send --no-share -k "$test_dir/ed25519.pub" -p alice < "$test_dir/plain" > "$test_dir/alias.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/alias.armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result" || return 1
-    ./sealpost send -k "$test_dir/ed25519.pub" -f "$test_dir/plain" -o "$test_dir/alias.age" alice \
+    ./sealpost send --no-share -k "$test_dir/ed25519.pub" -f "$test_dir/plain" -o "$test_dir/alias.age" alice \
         2> "$test_dir/alias-message" || return 1
     [[ "$(cat "$test_dir/alias-message")" = *'for alice (replacement) -> '* ]]
 }
-check 'offline alias send round trip and resolved status label' alias_offline_send
+check 'offline alias send --no-share round trip and resolved status label' alias_offline_send
 
 users_format() {
     cp "$SEALPOST_USERS" "$test_dir/saved-users" || return 1
@@ -371,6 +389,10 @@ online_directory() {
     cat > "$test_dir/mock-gh/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_TEST_LOG"
+case "$1 $2" in
+    'auth status') exit "${GH_TEST_AUTH_STATUS:-0}" ;;
+    'api user') printf '%s\n' "${GH_TEST_LOGIN:-self}"; exit 0 ;;
+esac
 case "$2" in
     orgs/example-org/members/outsider) exit 1 ;;
     orgs/example-org/members/*) exit 0 ;;
@@ -394,7 +416,7 @@ EOF
     if ./sealpost users add denied unsupported 2> "$test_dir/error"; then return 1; fi
     cmp -s "$test_dir/saved-users" "$SEALPOST_USERS" || return 1
     : > "$GH_TEST_LOG"
-    ./sealpost send -p online < "$test_dir/plain" > "$test_dir/online.armor" &&
+    ./sealpost send --no-share -p online < "$test_dir/plain" > "$test_dir/online.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/online.armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result" || return 1
     printf '%s\n' 'api orgs/example-org/members/github-login' 'api users/github-login/keys --paginate --jq .[].key' > "$test_dir/expected-gh"
@@ -408,21 +430,132 @@ EOF
     ./sealpost users add carol outsider 'Carol C.' || return 1
     cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG" || return 1
     : > "$GH_TEST_LOG"
-    ./sealpost send -p carol < "$test_dir/plain" > "$test_dir/no-org.armor" || return 1
+    ./sealpost send --no-share -p carol < "$test_dir/plain" > "$test_dir/no-org.armor" || return 1
     cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG"
 }
 check 'online validation, fetched name, alias lookup and configured org check' online_directory
 
 paginated_recipient_keys() {
-    PATH="$test_dir/mock-gh:$PATH" ./sealpost send -p paged < "$test_dir/plain" > "$test_dir/paged.armor" &&
+    PATH="$test_dir/mock-gh:$PATH" ./sealpost send --no-share -p paged < "$test_dir/plain" > "$test_dir/paged.armor" &&
         ./sealpost recv -i "$test_dir/ed25519" -p "$test_dir/paged.armor" > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result"
 }
 check 'recipient key lookup includes supported keys from later pages' paginated_recipient_keys
 
+all_recipients() {
+    local PATH="$test_dir/mock-gh:$PATH" SEALPOST_ORG=''
+    local SEALPOST_USERS="$test_dir/all-users"
+    export PATH SEALPOST_ORG SEALPOST_USERS
+    printf '# recipients\nfirst github-login\nsecond other-login\nduplicate GITHUB-LOGIN' > "$SEALPOST_USERS"
+    : > "$GH_TEST_LOG"
+    "$script" send --no-share -p all first other-login < "$test_dir/plain" > "$test_dir/all.armor" || return 1
+    printf '%s\n' 'api users/github-login/keys --paginate --jq .[].key' 'api users/other-login/keys --paginate --jq .[].key' > "$test_dir/expected-gh"
+    cmp -s "$test_dir/expected-gh" "$GH_TEST_LOG" || return 1
+    "$script" recv -i "$test_dir/ed25519" -p "$test_dir/all.armor" > "$test_dir/result" &&
+        cmp -s "$test_dir/plain" "$test_dir/result" || return 1
+    if "$script" users add --no-check all someone 2> "$test_dir/error"; then return 1; fi
+    grep -q 'all is reserved' "$test_dir/error" || return 1
+    printf '# empty\n' > "$SEALPOST_USERS"
+    if "$script" send --no-share -k "$test_dir/ed25519.pub" -p all < "$test_dir/plain" 2> "$test_dir/error"; then return 1; fi
+    grep -q 'directory is empty' "$test_dir/error" || return 1
+    rm "$SEALPOST_USERS"
+    if "$script" send --no-share -k "$test_dir/ed25519.pub" -p all < "$test_dir/plain" 2> "$test_dir/error"; then return 1; fi
+    grep -q 'No readable users directory' "$test_dir/error"
+}
+check 'all expands in order, deduplicates logins, rejects empty directories and reserved alias' all_recipients
+
+check_command() {
+    local PATH="$test_dir/mock-gh:$PATH" SEALPOST_ORG=''
+    local test_home="$test_dir/check-home" SEALPOST_IDENTITY=''
+    export PATH SEALPOST_ORG SEALPOST_IDENTITY
+    mkdir -p "$test_home/.ssh" || return 1
+    cp "$test_dir/wrong" "$test_home/.ssh/a_wrong"
+    cp "$test_dir/wrong.pub" "$test_home/.ssh/a_wrong.pub"
+    cp "$test_dir/ed25519" "$test_home/.ssh/z_right"
+    cp "$test_dir/ed25519.pub" "$test_home/.ssh/z_right.pub"
+    env HOME="$test_home" "$script" check > "$test_dir/check-output" &&
+        grep -Fxq 'OK: self, ~/.ssh/z_right opens secrets sent to you.' "$test_dir/check-output" &&
+        [ "$(sed -n '2p' "$test_dir/check-output")" = 'sealpost 0.2.0' ] || return 1
+    SEALPOST_IDENTITY="$test_dir/wrong" env HOME="$test_home" "$script" check -i "$test_dir/wrong" -i "$test_dir/ed25519" > "$test_dir/check-output" &&
+        grep -Fq "$test_dir/ed25519 opens secrets" "$test_dir/check-output" || return 1
+    SEALPOST_IDENTITY="$test_dir/ed25519" env HOME="$test_home" "$script" check > "$test_dir/check-output" || return 1
+    if SEALPOST_IDENTITY="$test_dir/wrong" env HOME="$test_home" "$script" check > "$test_dir/rejected" 2> "$test_dir/error"; then return 1; fi
+    [ ! -s "$test_dir/rejected" ] && grep -Fxq "  $test_dir/wrong" "$test_dir/error" &&
+        grep -q 'None matches.*https://github.com/settings/keys' "$test_dir/error" || return 1
+    if GH_TEST_LOGIN=unsupported env HOME="$test_home" "$script" check 2> "$test_dir/error"; then return 1; fi
+    grep -q 'No supported SSH keys.*https://github.com/settings/keys' "$test_dir/error" || return 1
+    if GH_TEST_AUTH_STATUS=1 env HOME="$test_home" "$script" check 2> "$test_dir/error"; then return 1; fi
+    grep -q 'gh auth login' "$test_dir/error" || return 1
+    rm "$test_home"/.ssh/*
+    if env HOME="$test_home" "$script" check 2> "$test_dir/error"; then return 1; fi
+    grep -q 'none found' "$test_dir/error" && [ -z "$(ls -A "$test_home/.ssh")" ]
+}
+check 'check discovers matching identities, respects overrides and reports key/auth failures' check_command
+
+installer_check() {
+    local PREFIX="$test_dir/install-prefix" SEALPOST_IDENTITY="$test_dir/ed25519"
+    local SEALPOST_ORG='' SEALPOST_REF=v0.2.0 DOWNLOAD_SCRIPT="$script"
+    local DOWNLOAD_LOG="$test_dir/download-log" PATH="$PATH" fixture tool
+    mkdir -p "$test_dir/install-tools" "$test_dir/shadow-bin" || return 1
+    # An isolated PATH exercises both downloaders without reaching the network.
+    for tool in bash mkdir mktemp rm head tail wc chmod mv cat cp age od tr grep cmp find; do
+        ln -s "$(command -v "$tool")" "$test_dir/install-tools/$tool" || return 1
+    done
+    ln -s "$test_dir/mock-gh/gh" "$test_dir/install-tools/gh" || return 1
+    cp "$script" "$test_dir/shadow-bin/sealpost" || return 1
+    cat > "$test_dir/install-tools/curl" <<'EOF'
+#!/bin/sh
+[ "$1" = -fsSL ] && [ "$3" = -o ] || exit 1
+printf '%s\n' "$2" >> "$DOWNLOAD_LOG"
+cp "$DOWNLOAD_SCRIPT" "$4"
+EOF
+    cat > "$test_dir/install-tools/wget" <<'EOF'
+#!/bin/sh
+[ "$1" = -q ] && [ "$2" = -O ] || exit 1
+printf '%s\n' "$4" >> "$DOWNLOAD_LOG"
+cp "$DOWNLOAD_SCRIPT" "$3"
+EOF
+    chmod +x "$test_dir/install-tools/curl" "$test_dir/install-tools/wget" || return 1
+    PATH="$test_dir/shadow-bin:$test_dir/install-tools"
+    export PATH PREFIX SEALPOST_IDENTITY SEALPOST_ORG SEALPOST_REF DOWNLOAD_SCRIPT DOWNLOAD_LOG
+    /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error" &&
+        grep -Fxq "Installed $PREFIX/bin/sealpost (sealpost 0.2.0)" "$test_dir/install-output" &&
+        grep -Fq "OK: self, $test_dir/ed25519 opens secrets sent to you." "$test_dir/install-output" &&
+        grep -Fq "on your PATH is $test_dir/shadow-bin/sealpost" "$test_dir/install-error" &&
+        grep -Fxq 'https://raw.githubusercontent.com/truesysadmin/sealpost/v0.2.0/sealpost' "$DOWNLOAD_LOG" || return 1
+    SEALPOST_IDENTITY="$test_dir/wrong" /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error" &&
+        grep -q 'None matches the keys on GitHub' "$test_dir/install-output" &&
+        grep -q 'Warning: install finished' "$test_dir/install-error" || return 1
+    GH_TEST_AUTH_STATUS=1 /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error" &&
+        ! grep -q 'OK:\|None matches' "$test_dir/install-output" || return 1
+    # None of these damaged downloads may replace a previously working install.
+    for fixture in short header tail syntax; do
+        case "$fixture" in
+            short) printf '#!/usr/bin/env bash\nesac\n' > "$test_dir/download" ;;
+            header) { printf '#!/bin/sh\n'; cat "$script"; } > "$test_dir/download" ;;
+            tail) { cat "$script"; printf '# truncated\n'; } > "$test_dir/download" ;;
+            syntax) { printf '#!/usr/bin/env bash\nif then\n'; cat "$script"; } > "$test_dir/download" ;;
+        esac
+        if DOWNLOAD_SCRIPT="$test_dir/download" /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error"; then return 1; fi
+        cmp -s "$script" "$PREFIX/bin/sealpost" &&
+            grep -q 'Downloaded script is' "$test_dir/install-error" || return 1
+        [ "$(find "$PREFIX/bin" -name '.sealpost.*' | wc -l)" -eq 0 ] || return 1
+    done
+    for fixture in '-bad' '../main' 'bad ref'; do
+        if SEALPOST_REF="$fixture" /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error"; then return 1; fi
+        grep -q 'invalid SEALPOST_REF' "$test_dir/install-error" || return 1
+    done
+    rm "$test_dir/install-tools/curl" || return 1
+    : > "$DOWNLOAD_LOG"
+    /bin/sh ./install.sh > "$test_dir/install-output" 2> "$test_dir/install-error" &&
+        cmp -s "$script" "$PREFIX/bin/sealpost" &&
+        grep -Fxq 'https://raw.githubusercontent.com/truesysadmin/sealpost/v0.2.0/sealpost' "$DOWNLOAD_LOG"
+}
+check 'installer validates downloads, checks keys, warns about PATH and supports wget' installer_check
+
 unterminated_key_and_block() {
     printf '%s' "$(cat "$test_dir/ed25519.pub")" > "$test_dir/no-newline.pub"
-    ./sealpost send -k "$test_dir/no-newline.pub" -p colleague < "$test_dir/plain" > "$test_dir/no-newline.armor" || return 1
+    ./sealpost send --no-share -k "$test_dir/no-newline.pub" -p colleague < "$test_dir/plain" > "$test_dir/no-newline.armor" || return 1
     printf '%s' "$(cat "$test_dir/no-newline.armor")" | \
         ./sealpost recv -i "$test_dir/ed25519" -p > "$test_dir/result" &&
         cmp -s "$test_dir/plain" "$test_dir/result" || return 1
@@ -493,7 +626,7 @@ gist_text_round_trip() (
     export PATH
     cd "$test_dir/shared-files" || return 1
     printf 'sealpost-file x\ntext with trailing newlines\n\n' > "$test_dir/gist-plain"
-    "$script" send --share -k "$test_dir/ed25519.pub" -p colleague < "$test_dir/gist-plain" > "$test_dir/url" || return 1
+    "$script" send -k "$test_dir/ed25519.pub" -p colleague < "$test_dir/gist-plain" > "$test_dir/url" || return 1
     url=$(cat "$test_dir/url")
     [ "$url" = https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef ] || return 1
     "$script" recv "$url" -i "$test_dir/ed25519" -p > "$test_dir/result" 2> "$test_dir/gist-error" &&
@@ -523,13 +656,14 @@ gist_text_round_trip() (
 check 'gist text, exact bytes, owner alias, truncated download and cleanup' gist_text_round_trip
 
 share_clipboard_fallback() (
-    local PATH="$gist_test_path" clipboard_test_mode
+    local PATH="$gist_test_path" clipboard_test_mode share_test_mode
+    local url=https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef
     export PATH
     # Exercise the real share function while controlling terminal/tool detection.
     # shellcheck source=sealpost
-    source "$script" --version > /dev/null
+    source "$script" --help > /dev/null
     # shellcheck disable=SC2317,SC2329 # Called by the sourced share function.
-    function [ { if test "$#" -eq 3 && test "$1" = -t; then return 0; fi; builtin [ "$@"; }
+    function [ { if test "$#" -eq 3 && test "$1" = -t; then test "${share_test_mode-}" != redirected; return; fi; builtin [ "$@"; }
     # shellcheck disable=SC2317,SC2329
     command() {
         case "$*" in
@@ -540,24 +674,72 @@ share_clipboard_fallback() (
     }
     # shellcheck disable=SC2317,SC2329
     pbcopy() { cat > "$test_dir/copied-url"; test "$clipboard_test_mode" = working; }
+    # shellcheck disable=SC2030 # Auto-burn is enabled only in this test subshell.
     local armored=fixture print_output=0 SEALPOST_AUTOBURN=1d
     local recipients=(colleague)
-    for clipboard_test_mode in missing failing working; do
+    for share_test_mode in missing failing working print redirected; do
+        clipboard_test_mode=$share_test_mode
+        print_output=0
+        if [ "$share_test_mode" = print ]; then clipboard_test_mode=working; print_output=1; fi
+        rm -f "$test_dir/copied-url"
         : > "$GIST_TEST_DIR/deleted"
         share_ciphertext > "$test_dir/fallback-url" 2> "$test_dir/fallback-error" || return 1
-        if [ "$clipboard_test_mode" = working ]; then
+        if [ "$share_test_mode" = working ]; then
             [ ! -s "$test_dir/fallback-url" ] &&
-                grep -Fxq 'Secret gist for colleague, link copied: https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef' "$test_dir/fallback-error" || return 1
+                [ "$(cat "$test_dir/copied-url")" = "sealpost recv $url" ] || return 1
+            printf 'Secret gist for colleague. Copied, paste it to the recipient:\n' > "$test_dir/expected-share"
         else
-            [ "$(cat "$test_dir/fallback-url")" = https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef ] &&
-                grep -Fxq 'Secret gist for colleague: https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef' "$test_dir/fallback-error" || return 1
+            [ "$(cat "$test_dir/fallback-url")" = "$url" ] || return 1
+            if [ "$share_test_mode" = print ] || [ "$share_test_mode" = redirected ]; then
+                [ ! -e "$test_dir/copied-url" ] || return 1
+            fi
+            printf 'Secret gist for colleague. Send them:\n' > "$test_dir/expected-share"
         fi
+        printf '  sealpost recv %s\nDelete it later: sealpost burn %s\n' "$url" "$url" >> "$test_dir/expected-share"
+        cmp -s "$test_dir/expected-share" "$test_dir/fallback-error" || return 1
         wait
         grep -qx 0123456789abcdef0123456789abcdef "$GIST_TEST_DIR/deleted" || return 1
     done
     rm -f "$GIST_TEST_DIR/deleted"
 )
-check 'terminal share prints URL on missing or failing clipboard and still auto-burns' share_clipboard_fallback
+check 'share copies recv command, preserves URL stdout with -p or fallback, and auto-burns' share_clipboard_fallback
+
+clipboard_gist_recv() (
+    local PATH="$gist_test_path" text
+    local url=https://gist.github.com/Alice-gh/0123456789abcdef0123456789abcdef
+    export PATH
+    cd "$test_dir/shared-files" || return 1
+    "$script" send -k "$test_dir/ed25519.pub" -p colleague < "$test_dir/gist-plain" > "$test_dir/url" || return 1
+    "$script" send --no-share -k "$test_dir/ed25519.pub" -p colleague < "$test_dir/gist-plain" > "$test_dir/clipboard-armor" || return 1
+    # shellcheck source=sealpost
+    source "$script" --help > /dev/null
+    # Pretend stdin is a terminal; plaintext still goes to stdout with -p.
+    # shellcheck disable=SC2317,SC2329
+    function [ {
+        if test "$#" -eq 3 && test "$1" = -t; then return 0; fi
+        if test "$#" -eq 4 && test "$1" = '!' && test "$2" = -t; then return 1; fi
+        builtin [ "$@"
+    }
+    # shellcheck disable=SC2317,SC2329
+    pbpaste() { cat "$test_dir/clipboard-input"; }
+    for text in "sealpost recv $url" "A secret: <$url>" "Link: <$url|secret>" \
+        "Please run: \`sealpost recv $url\`" "$url https://gist.github.com/Other/aaaaaaaaaaaaaaaaaaaa" \
+        "Here it is: $url." "Open $url, then burn it!"; do
+        printf '%s\n' "$text" > "$test_dir/clipboard-input"
+        recv_secret -i "$test_dir/ed25519" -p > "$test_dir/result" 2> "$test_dir/gist-error" &&
+            cmp -s "$test_dir/gist-plain" "$test_dir/result" &&
+            grep -qx 'From Alice-gh' "$test_dir/gist-error" && no_output_temps || return 1
+    done
+    cp "$test_dir/clipboard-armor" "$test_dir/clipboard-input"
+    recv_secret -i "$test_dir/ed25519" -p > "$test_dir/result" &&
+        cmp -s "$test_dir/gist-plain" "$test_dir/result" || return 1
+    for text in "${url}z" 'https://gist.github.com/Alice-gh/abc' 'https://gist.github.com/-bad/0123456789abcdef0123456789abcdef'; do
+        printf '%s\n' "$text" > "$test_dir/clipboard-input"
+        if (recv_secret -i "$test_dir/ed25519" -p) > "$test_dir/rejected" 2> "$test_dir/error"; then return 1; fi
+        [ ! -s "$test_dir/rejected" ] && grep -q 'Invalid gist URL or ID' "$test_dir/error" || return 1
+    done
+)
+check 'clipboard recv accepts commands and chat links, keeps armor and validates first URL' clipboard_gist_recv
 
 gist_file_round_trip() (
     local PATH="$gist_test_path" id=0123456789abcdef0123456789abcdef
@@ -603,11 +785,12 @@ check 'invalid encrypted filenames rejected without leftover files' gist_invalid
 gist_send_limits() (
     local PATH="$gist_test_path" name
     export PATH
-    if "$script" send --share -o "$test_dir/invalid" -k "$test_dir/ed25519.pub" colleague < "$test_dir/plain" 2> "$test_dir/error"; then return 1; fi
+    if "$script" send -f "$test_dir/plain" -o "$test_dir/invalid" -k "$test_dir/ed25519.pub" colleague < /dev/null 2> "$test_dir/error"; then return 1; fi
+    grep -q -- 'require --no-share' "$test_dir/error" || return 1
     if "$script" send --share --force -k "$test_dir/ed25519.pub" colleague < "$test_dir/plain" 2> "$test_dir/error"; then return 1; fi
     dd if=/dev/zero of="$test_dir/large" bs=1048576 count=6 2>/dev/null || return 1
     if "$script" send --share -f "$test_dir/large" -k "$test_dir/ed25519.pub" colleague 2> "$test_dir/error"; then return 1; fi
-    grep -q 'too large for a gist; send it with -f without --share' "$test_dir/error" || return 1
+    grep -q 'too large for a gist; use send --no-share -f' "$test_dir/error" || return 1
     for name in $'bad\nname' $'bad\rname'; do
         printf data > "$test_dir/source/$name"
         if "$script" send --share -f "$test_dir/source/$name" -k "$test_dir/ed25519.pub" colleague 2> "$test_dir/error"; then return 1; fi

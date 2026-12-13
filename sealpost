@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION=0.1.0
+VERSION=0.2.0
 # Literal newline and CR: bash 3.2 mishandles $'...' inside case patterns.
 NL=$'\n'
 CR=$'\r'
 
 usage() {
+    printf 'sealpost %s\n' "$VERSION"
     cat <<'EOF'
 Usage:
-  sealpost --version
-  sealpost send [-k <pubkeys-file>] [-p] [-f <path> [-o <out>] [--force]] <recipient> [<recipient>...]
+  sealpost send [-k <pubkeys-file>] [-p] [-f <path>] <recipient> [<recipient>...]
+  sealpost send --no-share [-k <pubkeys-file>] [-p] [-f <path> [-o <out>] [--force]] <recipient>...
+  sealpost check [-i <identity>]
   sealpost send alice bob
   sealpost send -f report.pdf alice
-  sealpost send --share [-f <path>] [-p] <recipient> [<recipient>...]
+  sealpost send all                       # every directory alias, deduplicated
   sealpost recv [-i <identity>] [-p] [-o <out>] [--force] <gist-url-or-id>
   sealpost burn <gist-url-or-id>...
   sealpost burn --all
   sealpost burn --older-than 1d              # suitable for cron/launchd
-  (send --share also deletes your sealpost gists older than SEALPOST_AUTOBURN, default 1d; off disables)
-  --share uploads armored ciphertext as a secret gist (files up to 5 MiB).
-  Share URLs are printed, or copied on a terminal unless -p is given.
-  Delete shared gists after recipients confirm; --share rejects -o/--force.
+  (send also deletes your sealpost gists older than SEALPOST_AUTOBURN, default 1d; off disables)
+  Send uploads ciphertext as a secret gist by default (files up to 5 MiB).
+  --share is accepted for compatibility; --no-share keeps ciphertext local.
+  Share URLs are printed; terminals copy a ready-to-send recv command unless -p is given.
+  sealpost --version                      # also: sealpost version
+  Delete shared gists after recipients confirm; -o/--force require --no-share.
   sealpost users
   sealpost users add [--force] [--no-check] <alias> <github-login> [name...]
   sealpost users add alice alice-gh "Alice A."
@@ -29,7 +33,9 @@ Usage:
 
 Send encrypts stdin (or a hidden prompt) to GitHub SSH keys.
 Recv decrypts a file, stdin, or the clipboard; -i may be repeated.
--f encrypts a file to ./<basename>.age by default, without clipboard use.
+Clipboard input accepts gist URLs, chat links, recv commands, or age armor.
+--no-share -f encrypts to ./<basename>.age without clipboard use.
+check verifies GitHub keys against local identities without sharing or clipboard use.
 Binary files decrypt to their basename without .age; -o selects an output.
 Output files are never overwritten unless --force is given.
 -p prints to stdout instead of copying when stdout is a terminal.
@@ -37,6 +43,8 @@ SEALPOST_ORG enables membership checks when non-empty; unset or empty skips them
 SEALPOST_IDENTITY selects a private key when no -i is supplied.
 SEALPOST_USERS selects the directory file (default: ~/.config/sealpost/users).
 Recipient aliases are resolved before GitHub lookup, including with -k.
+Recipient all expands the directory in file order; duplicate logins are removed.
+The alias all is reserved.
 users add checks SSH keys and optional organization membership; --no-check allows offline additions.
 EOF
 }
@@ -190,7 +198,7 @@ fetch_user_keys() {
     fi
     user_keys=$(gh api "users/$login/keys" --paginate --jq '.[].key') || die "Could not fetch SSH keys for $login."
     user_keys=$(printf '%s\n' "$user_keys" | supported_keys) || die "Could not filter SSH keys for $login."
-    [ -n "$user_keys" ] || die "No supported SSH keys (ssh-ed25519 or ssh-rsa) for $login."
+    [ -n "$user_keys" ] || die "No supported SSH keys (ssh-ed25519 or ssh-rsa) for $login. Add a key at https://github.com/settings/keys."
 }
 
 # ASCII-only name check without regex ranges or locale changes.
@@ -312,6 +320,7 @@ users_command() {
         rewrite_users "$users_file" rm "$alias" '' ''
         return
     fi
+    [ "$alias" != all ] || die 'User alias all is reserved.'
     [ "${#args[@]}" -ge 2 ] || die 'users add requires a GitHub login.'
     login=${args[1]}
     valid_directory_login "$login" || die "Invalid GitHub login: $login"
@@ -385,13 +394,13 @@ share_ciphertext() {
     done <<< "$gh_output"
     [ -n "$url" ] || die 'GitHub returned no gist URL.'
     if [ -t 1 ] && [ "$print_output" -eq 0 ] && choose_clipboard optional &&
-        printf '%s\n' "$url" | clipboard_write; then
-        printf 'Secret gist for %s, link copied: %s\n' "${recipients[*]}" "$url" >&2
+        printf 'sealpost recv %s\n' "$url" | clipboard_write; then
+        printf 'Secret gist for %s. Copied, paste it to the recipient:\n' "${recipients[*]}" >&2
     else
         printf '%s\n' "$url"
-        printf 'Secret gist for %s: %s\n' "${recipients[*]}" "$url" >&2
+        printf 'Secret gist for %s. Send them:\n' "${recipients[*]}" >&2
     fi
-    printf 'They run: sealpost recv <link>   Later you run: sealpost burn <link>\n' >&2
+    printf '  sealpost recv %s\nDelete it later: sealpost burn %s\n' "$url" "$url" >&2
     # Auto-burn: quietly delete own sealpost gists older than SEALPOST_AUTOBURN
     # (default 1d; "off" disables). Runs detached so sending never waits on it.
     case "$autoburn" in
@@ -449,11 +458,12 @@ burn_gists() {
 
 send_secret() {
     local keys_file='' print_output=0 keys='' login user_keys secret armored resolved_login recipient
-    local file='' out='' force=0 input_path status share=0 name size
+    local file='' out='' force=0 input_path status share=1 name size
     local logins=() recipients=() resolved_logins=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            --share) share=1; shift ;;
+            --share) shift ;;
+            --no-share) share=0; shift ;;
             -k) [ "$#" -ge 2 ] || die '-k requires a public keys file.'; keys_file=$2; shift 2 ;;
             -f) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-f requires a file path.'; [ -z "$file" ] || die 'send accepts only one -f file.'; file=$2; shift 2 ;;
             -o) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-o requires an output path.'; out=$2; shift 2 ;;
@@ -466,18 +476,39 @@ send_secret() {
         esac
     done
     [ "${#logins[@]}" -gt 0 ] || die 'send requires at least one GitHub login.'
-    [ -n "$file" ] || [ -z "$out" ] || die 'send -o requires -f.'
     if [ "$share" -eq 1 ]; then
-        [ -z "$out" ] && [ "$force" -eq 0 ] || die '--share cannot be used with -o or --force.'
+        [ -z "$out" ] && [ "$force" -eq 0 ] || die '-o and --force require --no-share.'
         require gh
     fi
+    [ -n "$file" ] || [ -z "$out" ] || die 'send -o requires -f.'
+    local expanded=() users_file=${SEALPOST_USERS:-$HOME/.config/sealpost/users}
+    local line entry_alias entry_login entry_name count folded label seen=''
     for recipient in "${logins[@]}"; do
+        if [ "$recipient" = all ]; then
+            [ -f "$users_file" ] && [ -r "$users_file" ] || die "No readable users directory for all: $users_file"
+            count=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                if parse_user_entry "$line"; then
+                    expanded+=("$entry_alias")
+                    count=$((count + 1))
+                fi
+            done < "$users_file"
+            [ "$count" -gt 0 ] || die 'Users directory is empty; all requires at least one entry.'
+        else
+            expanded+=("$recipient")
+        fi
+    done
+    for recipient in "${expanded[@]}"; do
         if lookup_user "$recipient"; then
-            recipients+=("$recipient ($resolved_login)")
+            label="$recipient ($resolved_login)"
         else
             resolved_login=$recipient
-            recipients+=("$recipient")
+            label=$recipient
         fi
+        folded=$(printf '%s' "$resolved_login" | tr '[:upper:]' '[:lower:]')
+        case "$NL$seen" in *"$NL$folded$NL"*) continue ;; esac
+        seen=$seen$folded$NL
+        recipients+=("$label")
         # Keep resolved logins separate from labels used in status messages.
         resolved_logins+=("$resolved_login")
     done
@@ -503,7 +534,7 @@ send_secret() {
             name=${file##*/}
             valid_file_name "$name" || die 'Invalid shared file basename.'
             size=$(wc -c < "$file") || die 'Could not determine file size.'
-            [ "$size" -le 5242880 ] || die 'too large for a gist; send it with -f without --share'
+            [ "$size" -le 5242880 ] || die 'too large for a gist; use send --no-share -f'
             armored=$({ printf 'sealpost-file %s\n' "$name"; cat -- "$file"; } |
                 run_age -a -R <(printf '%s\n' "$keys")) || die 'Encryption failed.'
             share_ciphertext
@@ -541,7 +572,7 @@ send_secret() {
     if [ -t 1 ] && [ "$print_output" -eq 0 ]; then
         choose_clipboard
         printf '%s\n' "$armored" | clipboard_write || die 'Could not copy ciphertext to clipboard.'
-        printf 'Encrypted for %s, copied to clipboard. Recipient runs: sealpost recv\n' "${recipients[*]}" >&2
+        printf 'Encrypted for %s, copied to clipboard. Send the encrypted text; they run sealpost recv.\n' "${recipients[*]}" >&2
     else
         printf '%s\n' "$armored"
     fi
@@ -564,10 +595,69 @@ extract_block() {
     return 1
 }
 
+# Populate the calling command's identities array, preserving explicit -i choices.
+find_identities() {
+    local pub first_line
+    if [ "${#identities[@]}" -eq 0 ]; then
+        if [ -n "${SEALPOST_IDENTITY-}" ]; then
+            identities+=("$SEALPOST_IDENTITY")
+        else
+            for pub in "$HOME"/.ssh/*.pub; do
+                [ -f "$pub" ] && [ -f "${pub%.pub}" ] || continue
+                first_line=''
+                IFS= read -r first_line < "$pub" || [ -n "$first_line" ] || continue
+                case "$first_line" in
+                    'ssh-ed25519 '*|'ssh-rsa '*) identities+=("${pub%.pub}") ;;
+                esac
+            done
+        fi
+    fi
+}
+
+check_keys() {
+    local identity login user_keys token armored opened display
+    local identities=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -i) [ "$#" -ge 2 ] && [ -n "$2" ] || die '-i requires an identity file.'; identities+=("$2"); shift 2 ;;
+            -h|--help) usage; return ;;
+            *) die "Unknown check option: $1" ;;
+        esac
+    done
+    require age
+    require gh
+    gh auth status >/dev/null 2>&1 || die 'GitHub authentication failed; run gh auth login.'
+    login=$(gh api user --jq .login) || die 'Could not fetch your GitHub login.'
+    valid_directory_login "$login" || die 'GitHub returned an invalid login.'
+    fetch_user_keys "$login"
+    token=$(od -An -N32 -tx1 /dev/urandom) || die 'Could not generate check token.'
+    armored=$(printf '%s' "$token" | run_age -a -R <(printf '%s\n' "$user_keys")) || die 'Encryption failed.'
+    find_identities
+    for identity in ${identities[@]+"${identities[@]}"}; do
+        if opened=$(printf '%s\n' "$armored" | run_age -d -i "$identity" 2>/dev/null) && [ "$opened" = "$token" ]; then
+            display=$identity
+            # shellcheck disable=SC2088 # Print a literal home abbreviation.
+            case "$display" in "$HOME"/*) display="~/${display#"$HOME"/}" ;; esac
+            printf 'OK: %s, %s opens secrets sent to you.\n' "$login" "$display"
+            printf 'sealpost %s\n' "$VERSION"
+            return
+        fi
+    done
+    printf 'Private key files tried:\n' >&2
+    if [ "${#identities[@]}" -eq 0 ]; then
+        printf '  (none found; use -i or SEALPOST_IDENTITY)\n' >&2
+    else
+        printf '  %s\n' "${identities[@]}" >&2
+    fi
+    die 'None matches the keys on GitHub. Check https://github.com/settings/keys.'
+}
+
 recv_secret() {
-    local print_output=0 file='' identity pub first_line armored secret
+    local print_output=0 file='' identity first_line armored secret
     local out='' force=0 name hash_tool hash gist_id='' owner truncated raw_url
-    local temp='' payload_temp=''
+    local temp='' payload_temp='' clipboard_text=''
+    # shellcheck disable=SC2016 # Backticks are literal URL delimiters.
+    local gist_url_pattern='https://gist[.]github[.]com/[^/[:space:]<>`|"()]+/[^[:space:]<>`|"()]+'
     local identities=() age_args=() inputs=()
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -584,22 +674,21 @@ recv_secret() {
     [ "${#inputs[@]}" -le 1 ] || die 'recv accepts at most one input file.'
     if [ "${#inputs[@]}" -eq 1 ]; then file=${inputs[0]}; fi
     require age
-    if [ "${#identities[@]}" -eq 0 ]; then
-        if [ -n "${SEALPOST_IDENTITY-}" ]; then
-            identities+=("$SEALPOST_IDENTITY")
-        else
-            for pub in "$HOME"/.ssh/*.pub; do
-                [ -f "$pub" ] && [ -f "${pub%.pub}" ] || continue
-                first_line=''
-                IFS= read -r first_line < "$pub" || [ -n "$first_line" ] || continue
-                case "$first_line" in
-                    'ssh-ed25519 '*|'ssh-rsa '*) identities+=("${pub%.pub}") ;;
-                esac
-            done
-        fi
-    fi
+    find_identities
     [ "${#identities[@]}" -gt 0 ] || die 'No SSH identities found; use -i or SEALPOST_IDENTITY.'
     for identity in "${identities[@]}"; do age_args+=(-i "$identity"); done
+    if [ "${#inputs[@]}" -eq 0 ] && [ -t 0 ]; then
+        choose_clipboard
+        clipboard_text=$(clipboard_read) || die 'Could not read clipboard.'
+        if [[ "$clipboard_text" =~ $gist_url_pattern ]]; then
+            file=${BASH_REMATCH[0]}
+            # Drop sentence punctuation after a link pasted inside a message.
+            while :; do
+                case "$file" in *[.,\;:!?]) file=${file%?} ;; *) break ;; esac
+            done
+            parse_gist_id "$file" || die "Invalid gist URL or ID: $file"
+        fi
+    fi
     if [ -n "$file" ] && [ ! -e "$file" ] && parse_gist_id "$file"; then
         require gh
         owner=$(gh api "gists/$gist_id" --jq .owner.login) || die 'Could not fetch gist owner.'
@@ -674,8 +763,7 @@ recv_secret() {
     elif [ ! -t 0 ]; then
         armored=$(extract_block) || die 'No complete age armor block found in stdin.'
     else
-        choose_clipboard
-        armored=$(clipboard_read | extract_block) || die 'Could not read a complete age armor block from clipboard.'
+        armored=$(printf '%s\n' "$clipboard_text" | extract_block) || die 'Could not read a complete age armor block from clipboard.'
     fi
     if [ -n "$out" ]; then
         decrypt_file "$out" "$force" <<< "$armored"
@@ -707,9 +795,10 @@ recv_secret() {
 }
 
 case "${1-}" in
-    --version) printf 'sealpost %s\n' "$VERSION" ;;
     ''|-h|--help) usage ;;
+    --version|version) printf 'sealpost %s\n' "$VERSION" ;;
     send) shift; send_secret "$@" ;;
+    check) shift; check_keys "$@" ;;
     recv) shift; recv_secret "$@" ;;
     burn) shift; burn_gists "$@" ;;
     users) shift; users_command "$@" ;;
